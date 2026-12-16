@@ -376,12 +376,14 @@ public:
 		enum ShaderVersion {
 			SHADER_VERSION_DEFAULT,
 			SHADER_VERSION_SEPARATE_SPECULAR,
+			SHADER_VERSION_MAX // Ubershader versions are placed after these.
 		};
 
 		struct PipelineKey {
 			RD::FramebufferFormatID framebuffer_format_id;
 			ShaderSpecialization shader_specialization = {};
 			uint32_t separate_specular = false;
+			uint32_t ubershader = false;
 
 			uint32_t hash() const {
 				uint32_t h = hash_murmur3_one_64(framebuffer_format_id);
@@ -389,6 +391,7 @@ public:
 				h = hash_murmur3_one_32(shader_specialization.packed_1, h);
 				h = hash_murmur3_one_32(shader_specialization.packed_2, h);
 				h = hash_murmur3_one_32(separate_specular, h);
+				h = hash_murmur3_one_32(ubershader, h);
 				return hash_fmix32(h);
 			}
 		};
@@ -441,7 +444,8 @@ public:
 	uint32_t get_pipeline_compilations(RSE::PipelineSource p_source);
 	RID get_default_shader_rd(bool p_is_multiview = false);
 	RID get_deferred_lighting_shader_rd();
-	RID get_deferred_lighting_pipeline(RD::FramebufferFormatID p_framebuffer_format_id, const ShaderSpecialization &p_specialization, bool p_separate_specular);
+	void compile_deferred_lighting_ubershader(RD::FramebufferFormatID p_framebuffer_format_id, bool p_separate_specular);
+	RID get_deferred_lighting_pipeline(RD::FramebufferFormatID p_framebuffer_format_id, const ShaderSpecialization &p_specialization, bool p_separate_specular, bool &r_ubershader);
 };
 
 } // namespace RendererSceneRenderImplementation

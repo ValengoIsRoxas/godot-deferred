@@ -20,6 +20,9 @@
 #define GBUFFER_INSTANCE_INDEX_MASK 0x7FFFFFFFu
 #define GBUFFER_DIFFUSE_BURLEY_BIT 0x80000000u
 
+// Highest value that can be stored in a half float.
+#define GBUFFER_EMISSION_MAX 65504.0
+
 #ifdef MODE_RENDER_GBUFFER
 
 // Locations 0 to 2 are used by the normal/roughness, VoxelGI and motion vectors buffers.
@@ -71,25 +74,44 @@ bool gbuffer_diffuse_burley;
 // Whether the neighbor used to compute derivatives belongs to a different surface.
 bvec2 gbuffer_edge;
 
-vec3 gbuffer_get_vertex(ivec2 p_pos, mat4 p_inv_projection, vec2 p_pixel_size) {
-	float depth = texelFetch(sampler2D(gbuffer_depth_texture, SAMPLER_NEAREST_CLAMP), p_pos, 0).r;
+float gbuffer_get_depth(ivec2 p_pos) {
+	return texelFetch(sampler2D(gbuffer_depth_texture, SAMPLER_NEAREST_CLAMP), p_pos, 0).r;
+}
+
+vec3 gbuffer_get_vertex(ivec2 p_pos, float p_depth, mat4 p_inv_projection, vec2 p_pixel_size) {
 	vec2 uv = (vec2(p_pos) + 0.5) * p_pixel_size;
-	vec4 vertex = p_inv_projection * vec4(uv * 2.0 - 1.0, depth, 1.0);
+	vec4 vertex = p_inv_projection * vec4(uv * 2.0 - 1.0, p_depth, 1.0);
 	return vertex.xyz / vertex.w;
 }
 
 // Returns the derivative towards the neighbor that is most likely to be part of the same surface.
-vec3 gbuffer_get_vertex_derivative(ivec2 p_pos, ivec2 p_offset, ivec2 p_size, mat4 p_inv_projection, vec2 p_pixel_size) {
-	vec3 next = gbuffer_get_vertex(p_pos + p_offset, p_inv_projection, p_pixel_size) - vertex_interp;
-	vec3 prev = vertex_interp - gbuffer_get_vertex(p_pos - p_offset, p_inv_projection, p_pixel_size);
+vec3 gbuffer_get_vertex_derivative(ivec2 p_pos, float p_depth, ivec2 p_offset, ivec2 p_size, mat4 p_inv_projection, vec2 p_pixel_size) {
+	vec3 next = gbuffer_get_vertex(p_pos + p_offset, gbuffer_get_depth(p_pos + p_offset), p_inv_projection, p_pixel_size) - vertex_interp;
+	vec3 prev = vertex_interp - gbuffer_get_vertex(p_pos - p_offset, gbuffer_get_depth(p_pos - p_offset), p_inv_projection, p_pixel_size);
 
+	vec3 derivative;
 	if (any(lessThan(p_pos - p_offset, ivec2(0)))) {
-		return next;
+		derivative = next;
 	} else if (any(greaterThanEqual(p_pos + p_offset, p_size))) {
-		return prev;
+		derivative = prev;
 	} else {
-		return abs(next.z) < abs(prev.z) ? next : prev;
+		derivative = abs(next.z) < abs(prev.z) ? next : prev;
 	}
+
+	// If the derivative is much larger than the pixel, the surface is either seen at a grazing angle or thinner than a pixel.
+	// In the latter case both neighbors belong to other surfaces, so use the plane defined by the geometry normal instead.
+	vec3 pixel = gbuffer_get_vertex(p_pos + p_offset, p_depth, p_inv_projection, p_pixel_size) - vertex_interp;
+	float derivative_length2 = dot(derivative, derivative);
+	if (!(derivative_length2 < 16.0 * dot(pixel, pixel))) {
+		bool orthogonal = p_inv_projection[2][3] == 0.0;
+		vec3 ray = orthogonal ? vec3(0.0, 0.0, -1.0) : vertex_interp + pixel;
+		vec3 plane_derivative = pixel - ray * (dot(normal_interp, pixel) / dot(normal_interp, ray));
+		if (4.0 * dot(plane_derivative, plane_derivative) < derivative_length2) {
+			derivative = plane_derivative;
+		}
+	}
+
+	return derivative;
 }
 
 // Returns whether there is a surface to light in this pixel. The G-buffer must be loaded before
@@ -101,13 +123,14 @@ bool gbuffer_load(mat4 p_inv_projection, vec2 p_pixel_size) {
 	vec4 emission_variance = texelFetch(sampler2D(gbuffer_emission_texture, SAMPLER_NEAREST_CLAMP), pos, 0);
 	uint instance = surface.w & GBUFFER_INSTANCE_INDEX_MASK;
 
-	vertex_interp = gbuffer_get_vertex(pos, p_inv_projection, p_pixel_size);
+	float depth = gbuffer_get_depth(pos);
+	vertex_interp = gbuffer_get_vertex(pos, depth, p_inv_projection, p_pixel_size);
 	normal_interp = oct_to_vec3(unpackSnorm2x16(surface.y));
 	instance_index_interp = instance - 1;
 
 	ivec2 size = textureSize(sampler2D(gbuffer_depth_texture, SAMPLER_NEAREST_CLAMP), 0);
-	gbuffer_vertex_ddx = gbuffer_get_vertex_derivative(pos, ivec2(1, 0), size, p_inv_projection, p_pixel_size);
-	gbuffer_vertex_ddy = gbuffer_get_vertex_derivative(pos, ivec2(0, 1), size, p_inv_projection, p_pixel_size);
+	gbuffer_vertex_ddx = gbuffer_get_vertex_derivative(pos, depth, ivec2(1, 0), size, p_inv_projection, p_pixel_size);
+	gbuffer_vertex_ddy = gbuffer_get_vertex_derivative(pos, depth, ivec2(0, 1), size, p_inv_projection, p_pixel_size);
 
 	gbuffer_albedo = albedo_ao.rgb;
 	gbuffer_ao = albedo_ao.a;

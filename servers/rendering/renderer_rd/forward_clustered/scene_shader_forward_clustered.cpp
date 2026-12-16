@@ -794,8 +794,11 @@ void SceneShaderForwardClustered::init(const String p_defines) {
 			shader.enable_group(SHADER_GROUP_DEFERRED);
 
 			Vector<String> lighting_versions;
-			lighting_versions.push_back("\n#define MODE_DEFERRED_LIGHTING\n"); // SHADER_VERSION_DEFAULT
-			lighting_versions.push_back("\n#define MODE_DEFERRED_LIGHTING\n#define MODE_SEPARATE_SPECULAR\n"); // SHADER_VERSION_SEPARATE_SPECULAR
+			for (uint32_t ubershader = 0; ubershader < 2; ubershader++) {
+				const String base_define = ubershader ? "\n#define UBERSHADER\n" : "";
+				lighting_versions.push_back(base_define + "\n#define MODE_DEFERRED_LIGHTING\n"); // SHADER_VERSION_DEFAULT
+				lighting_versions.push_back(base_define + "\n#define MODE_DEFERRED_LIGHTING\n#define MODE_SEPARATE_SPECULAR\n"); // SHADER_VERSION_SEPARATE_SPECULAR
+			}
 			deferred_lighting.shader.initialize(lighting_versions, p_defines, Vector<RD::PipelineImmutableSampler>(), dynamic_buffers);
 			deferred_lighting.shader_version = deferred_lighting.shader.version_create();
 			deferred_lighting.pipeline_hash_map.set_creation_object_and_function(this, &SceneShaderForwardClustered::_create_deferred_lighting_pipeline);
@@ -1138,10 +1141,6 @@ void SceneShaderForwardClustered::set_default_specialization(const ShaderSpecial
 	for (ShaderData &shader_data : shader_list) {
 		shader_data.pipeline_hash_map.clear_pipelines();
 	}
-
-	if (deferred_shading_enabled) {
-		deferred_lighting.pipeline_hash_map.clear_pipelines();
-	}
 }
 
 void SceneShaderForwardClustered::enable_multiview_shader_group() {
@@ -1196,19 +1195,26 @@ RID SceneShaderForwardClustered::get_default_shader_rd(bool p_is_multiview) {
 }
 
 void SceneShaderForwardClustered::_create_deferred_lighting_pipeline(DeferredLighting::PipelineKey p_pipeline_key) {
+	int shader_version = p_pipeline_key.separate_specular ? DeferredLighting::SHADER_VERSION_SEPARATE_SPECULAR : DeferredLighting::SHADER_VERSION_DEFAULT;
+
 	Vector<RD::PipelineSpecializationConstant> specialization_constants;
-	RD::PipelineSpecializationConstant sc;
-	sc.constant_id = 0;
-	sc.int_value = p_pipeline_key.shader_specialization.packed_0;
-	sc.type = RD::PIPELINE_SPECIALIZATION_CONSTANT_TYPE_INT;
-	specialization_constants.push_back(sc);
+	if (p_pipeline_key.ubershader) {
+		// The ubershader reads the specialization from the push constant.
+		shader_version += DeferredLighting::SHADER_VERSION_MAX;
+	} else {
+		RD::PipelineSpecializationConstant sc;
+		sc.constant_id = 0;
+		sc.int_value = p_pipeline_key.shader_specialization.packed_0;
+		sc.type = RD::PIPELINE_SPECIALIZATION_CONSTANT_TYPE_INT;
+		specialization_constants.push_back(sc);
 
-	sc.constant_id = 1;
-	sc.int_value = p_pipeline_key.shader_specialization.packed_1;
-	sc.type = RD::PIPELINE_SPECIALIZATION_CONSTANT_TYPE_INT;
-	specialization_constants.push_back(sc);
+		sc.constant_id = 1;
+		sc.int_value = p_pipeline_key.shader_specialization.packed_1;
+		sc.type = RD::PIPELINE_SPECIALIZATION_CONSTANT_TYPE_INT;
+		specialization_constants.push_back(sc);
+	}
 
-	RID shader_rid = deferred_lighting.shader.version_get_shader(deferred_lighting.shader_version, p_pipeline_key.separate_specular ? DeferredLighting::SHADER_VERSION_SEPARATE_SPECULAR : DeferredLighting::SHADER_VERSION_DEFAULT);
+	RID shader_rid = deferred_lighting.shader.version_get_shader(deferred_lighting.shader_version, shader_version);
 	ERR_FAIL_COND(shader_rid.is_null());
 
 	// Color pass -> attachment 0: Color/Diffuse, attachment 1: Separate Specular
@@ -1222,7 +1228,15 @@ RID SceneShaderForwardClustered::get_deferred_lighting_shader_rd() {
 	return deferred_lighting.shader.version_get_shader(deferred_lighting.shader_version, DeferredLighting::SHADER_VERSION_DEFAULT);
 }
 
-RID SceneShaderForwardClustered::get_deferred_lighting_pipeline(RD::FramebufferFormatID p_framebuffer_format_id, const ShaderSpecialization &p_specialization, bool p_separate_specular) {
+void SceneShaderForwardClustered::compile_deferred_lighting_ubershader(RD::FramebufferFormatID p_framebuffer_format_id, bool p_separate_specular) {
+	DeferredLighting::PipelineKey pipeline_key;
+	pipeline_key.framebuffer_format_id = p_framebuffer_format_id;
+	pipeline_key.separate_specular = p_separate_specular;
+	pipeline_key.ubershader = true;
+	deferred_lighting.pipeline_hash_map.compile_pipeline(pipeline_key, pipeline_key.hash(), RSE::PIPELINE_SOURCE_SURFACE, true);
+}
+
+RID SceneShaderForwardClustered::get_deferred_lighting_pipeline(RD::FramebufferFormatID p_framebuffer_format_id, const ShaderSpecialization &p_specialization, bool p_separate_specular, bool &r_ubershader) {
 	DeferredLighting::PipelineKey pipeline_key;
 	pipeline_key.framebuffer_format_id = p_framebuffer_format_id;
 	pipeline_key.shader_specialization = p_specialization;
@@ -1230,13 +1244,13 @@ RID SceneShaderForwardClustered::get_deferred_lighting_pipeline(RD::FramebufferF
 
 	RID pipeline = deferred_lighting.pipeline_hash_map.get_pipeline(pipeline_key, pipeline_key.hash(), false, RSE::PIPELINE_SOURCE_SPECIALIZATION);
 	if (pipeline.is_valid()) {
+		r_ubershader = false;
 		return pipeline;
 	}
 
-	// The specialized pipeline is still being compiled in the background. Use a more generic version in the meantime, with the features
-	// that depend on the visible positional lights always enabled. This has no effect on the result, as the shader also checks them for each light.
-	pipeline_key.shader_specialization.use_light_projector = true;
-	pipeline_key.shader_specialization.use_light_soft_shadows = true;
-	pipeline_key.shader_specialization.cluster_has_area_light = true;
+	// The specialized pipeline is still being compiled in the background, so use the ubershader in the meantime.
+	r_ubershader = true;
+	pipeline_key.shader_specialization = {};
+	pipeline_key.ubershader = true;
 	return deferred_lighting.pipeline_hash_map.get_pipeline(pipeline_key, pipeline_key.hash(), true, RSE::PIPELINE_SOURCE_DRAW);
 }

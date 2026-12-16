@@ -1946,7 +1946,8 @@ void RenderForwardClustered::_render_deferred_lighting(const RenderDataRD *p_ren
 	}
 
 	RID framebuffer = rb_data->get_deferred_lighting_fb(p_separate_specular);
-	RID pipeline = scene_shader.get_deferred_lighting_pipeline(RD::get_singleton()->framebuffer_get_format(framebuffer), specialization, p_separate_specular);
+	bool ubershader = false;
+	RID pipeline = scene_shader.get_deferred_lighting_pipeline(RD::get_singleton()->framebuffer_get_format(framebuffer), specialization, p_separate_specular, ubershader);
 
 	RID rp_uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_DEFERRED, p_render_data, false, p_radiance_texture, p_samplers, p_uniform_buffer_index, true);
 
@@ -1957,6 +1958,11 @@ void RenderForwardClustered::_render_deferred_lighting(const RenderDataRD *p_ren
 	RID gbuffer_uniform_set = UniformSetCacheRD::get_singleton()->get_cache(scene_shader.get_deferred_lighting_shader_rd(), GBUFFER_UNIFORM_SET, u_depth, u_albedo, u_surface, u_emission);
 
 	SceneState::PushConstant push_constant = {};
+	uint32_t push_constant_size = sizeof(SceneState::PushConstant) - sizeof(SceneState::PushConstantUbershader);
+	if (ubershader) {
+		push_constant_size = sizeof(SceneState::PushConstant);
+		push_constant.ubershader.specialization = specialization;
+	}
 
 	RD::DrawListID draw_list = RD::get_singleton()->draw_list_begin(framebuffer, p_clear_color ? RD::DRAW_CLEAR_COLOR_ALL : RD::DRAW_DEFAULT_ALL, p_clear_color_values, 0.0f, 0u, p_render_data->render_region);
 	if (pipeline.is_valid()) {
@@ -1964,7 +1970,7 @@ void RenderForwardClustered::_render_deferred_lighting(const RenderDataRD *p_ren
 		RD::get_singleton()->draw_list_bind_uniform_set(draw_list, render_base_uniform_set, SCENE_UNIFORM_SET);
 		RD::get_singleton()->draw_list_bind_uniform_set(draw_list, rp_uniform_set, RENDER_PASS_UNIFORM_SET);
 		RD::get_singleton()->draw_list_bind_uniform_set(draw_list, gbuffer_uniform_set, GBUFFER_UNIFORM_SET);
-		RD::get_singleton()->draw_list_set_push_constant(draw_list, &push_constant, sizeof(SceneState::PushConstant) - sizeof(SceneState::PushConstantUbershader));
+		RD::get_singleton()->draw_list_set_push_constant(draw_list, &push_constant, push_constant_size);
 		RD::get_singleton()->draw_list_draw(draw_list, false, 1u, 3u);
 	}
 	RD::get_singleton()->draw_list_end();
@@ -4558,7 +4564,9 @@ void RenderForwardClustered::_geometry_instance_add_surface_with_material(Geomet
 		flags |= GeometryInstanceSurfaceDataCache::FLAG_PASS_SHADOW;
 	}
 
-	if (scene_shader.deferred_shading_enabled && p_material->shader_data->uses_deferred_shading()) {
+	// Forward shading is done after deferred shading, so materials with a high priority must use it to be drawn on top of the others.
+	const bool uses_high_priority = p_material->priority > -RSE::MATERIAL_RENDER_PRIORITY_MIN;
+	if (scene_shader.deferred_shading_enabled && !uses_high_priority && p_material->shader_data->uses_deferred_shading()) {
 		flags |= GeometryInstanceSurfaceDataCache::FLAG_USES_DEFERRED_SHADING;
 	}
 
@@ -5054,6 +5062,34 @@ static RD::FramebufferFormatID _get_gbuffer_framebuffer_format_for_pipeline(bool
 	return RD::get_singleton()->framebuffer_format_create_multipass(attachments, passes);
 }
 
+static RD::FramebufferFormatID _get_deferred_lighting_framebuffer_format_for_pipeline(RD::DataFormat p_color_format, bool p_can_be_storage, bool p_specular) {
+	RD::AttachmentFormat attachment;
+	thread_local Vector<RD::AttachmentFormat> attachments;
+	attachments.clear();
+
+	attachment.format = p_color_format;
+	attachment.usage_flags = RenderSceneBuffersRD::get_color_usage_bits(false, false, p_can_be_storage);
+	attachments.push_back(attachment);
+
+	if (p_specular) {
+		attachment.format = RenderForwardClustered::RenderBufferDataForwardClustered::get_specular_format();
+		attachment.usage_flags = RenderForwardClustered::RenderBufferDataForwardClustered::get_specular_usage_bits(false, false, p_can_be_storage);
+	} else {
+		attachment.usage_flags = RD::AttachmentFormat::UNUSED_ATTACHMENT;
+	}
+	attachments.push_back(attachment);
+
+	thread_local Vector<RD::FramebufferPass> passes;
+	passes.resize(1);
+	passes.ptrw()[0].color_attachments.resize(2);
+
+	int *color_attachments = passes.ptrw()[0].color_attachments.ptrw();
+	color_attachments[0] = 0;
+	color_attachments[1] = p_specular ? 1 : RD::ATTACHMENT_UNUSED;
+
+	return RD::get_singleton()->framebuffer_format_create_multipass(attachments, passes);
+}
+
 static RD::FramebufferFormatID _get_shadow_cubemap_framebuffer_format_for_pipeline() {
 	thread_local LocalVector<RD::AttachmentFormat> attachments;
 	attachments.clear();
@@ -5292,8 +5328,24 @@ void RenderForwardClustered::_update_dirty_geometry_instances() {
 	_update_dirty_geometry_pipelines();
 }
 
+void RenderForwardClustered::_compile_deferred_lighting_pipelines(const GlobalPipelineData &p_global) {
+	if (!p_global.use_deferred) {
+		return;
+	}
+
+	const RD::DataFormat buffers_color_format = _render_buffers_get_preferred_color_format();
+	const bool buffers_can_be_storage = _render_buffers_can_be_storage();
+	const uint32_t separate_specular_iterations = p_global.use_separate_specular ? 2 : 1;
+	for (uint32_t separate_specular = 0; separate_specular < separate_specular_iterations; separate_specular++) {
+		const RD::FramebufferFormatID framebuffer_format_id = _get_deferred_lighting_framebuffer_format_for_pipeline(buffers_color_format, buffers_can_be_storage, separate_specular);
+		scene_shader.compile_deferred_lighting_ubershader(framebuffer_format_id, separate_specular);
+	}
+}
+
 void RenderForwardClustered::_update_dirty_geometry_pipelines() {
 	if (global_pipeline_data_required.key != global_pipeline_data_compiled.key) {
+		_compile_deferred_lighting_pipelines(global_pipeline_data_required);
+
 		// Go through the entire list of surfaces and compile pipelines for everything again.
 		for (GeometryInstanceSurfaceDataCache &surface_cache : geometry_surface_compilation_all_list) {
 			_mesh_generate_all_pipelines_for_surface_cache(&surface_cache, global_pipeline_data_required);
@@ -5700,6 +5752,7 @@ RenderForwardClustered::RenderForwardClustered() {
 
 	_update_shader_quality_settings();
 	_update_global_pipeline_data_requirements_from_project();
+	_compile_deferred_lighting_pipelines(global_pipeline_data_required);
 
 	taa = memnew(RendererRD::TAA);
 	fsr2_effect = memnew(RendererRD::FSR2Effect);

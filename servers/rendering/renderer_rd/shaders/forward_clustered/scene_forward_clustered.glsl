@@ -3188,7 +3188,9 @@ void fragment_shader(in SceneData scene_data) {
 	// The roughness limiter must be applied after decals, so store what it needs to be able to do it while lighting.
 	vec3 normal_ddx = dFdx(normal);
 	vec3 normal_ddy = dFdy(normal);
-	gbuffer_emission_output_buffer = vec4(emission, dot(normal_ddx, normal_ddx) + dot(normal_ddy, normal_ddy));
+	// Values that are too high are stored as infinity by some GPUs, which fog would not be able to attenuate.
+	gbuffer_emission_output_buffer.rgb = clamp(emission, vec3(-GBUFFER_EMISSION_MAX), vec3(GBUFFER_EMISSION_MAX));
+	gbuffer_emission_output_buffer.a = dot(normal_ddx, normal_ddx) + dot(normal_ddy, normal_ddy);
 #endif // MODE_RENDER_GBUFFER
 
 //nothing happens, so a tree-ssa optimizer will result in no fragment shader :)

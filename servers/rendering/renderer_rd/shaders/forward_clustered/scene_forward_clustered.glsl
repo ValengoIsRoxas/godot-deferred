@@ -17,6 +17,16 @@
 #define OUTPUT_IS_MULTIVIEW false
 #endif
 
+#ifdef MODE_DEFERRED_LIGHTING
+
+void main() {
+	// Fullscreen triangle.
+	vec2 base_arr[3] = vec2[](vec2(-1.0, -1.0), vec2(-1.0, 3.0), vec2(3.0, -1.0));
+	gl_Position = vec4(base_arr[gl_VertexIndex], 0.0, 1.0);
+}
+
+#else // MODE_DEFERRED_LIGHTING
+
 /* INPUT ATTRIBS */
 
 // Always contains vertex position in XYZ, can contain tangent angle in W.
@@ -859,6 +869,8 @@ void main() {
 			screen_position);
 }
 
+#endif // MODE_DEFERRED_LIGHTING
+
 #[fragment]
 
 #version 450
@@ -880,7 +892,7 @@ void main() {
 
 /* Varyings */
 
-#if defined(TEXTURE_STREAMING) && !defined(MODE_RENDER_DEPTH) && (defined(UV_USED) || defined(STREAMING_LOD_USED))
+#if defined(TEXTURE_STREAMING) && (!defined(MODE_RENDER_DEPTH) || defined(MODE_RENDER_GBUFFER)) && (defined(UV_USED) || defined(STREAMING_LOD_USED))
 // Since material feedback writes to a ssbo buffer, early fragment tests likely get disabled by the
 // driver so unless we want really bad performance, we need to force enable it again.
 //
@@ -890,7 +902,7 @@ void main() {
 #define TEXTURE_STREAMING_MAY_DISCARD
 #endif
 
-#if defined(DEPTH_TEST_DISABLED_USED) || defined(DEPTH_DRAW_NEVER_USED) || (defined(TEXTURE_STREAMING_DEPTH_PREPASS) && !defined(DEPTH_DRAW_ALWAYS_USED))
+#if defined(DEPTH_TEST_DISABLED_USED) || defined(DEPTH_DRAW_NEVER_USED) || (defined(TEXTURE_STREAMING_DEPTH_PREPASS) && !defined(DEPTH_DRAW_ALWAYS_USED) && !defined(MODE_RENDER_GBUFFER))
 #define TEXTURE_STREAMING_NO_DEPTH_WRITE
 #endif
 
@@ -899,11 +911,13 @@ layout(early_fragment_tests) in;
 #endif
 #endif // TEXTURE_STREAMING
 
+#ifndef MODE_DEFERRED_LIGHTING
 layout(location = 0) in vec3 vertex_interp;
 
 #ifdef NORMAL_USED
 layout(location = 1) in vec3 normal_interp;
 #endif
+#endif // !MODE_DEFERRED_LIGHTING
 
 #if defined(COLOR_USED)
 layout(location = 2) in vec4 color_interp;
@@ -939,7 +953,9 @@ layout(location = 9) in float dp_clip;
 
 #endif
 
+#ifndef MODE_DEFERRED_LIGHTING
 layout(location = 10) in flat uint instance_index_interp;
+#endif
 
 #ifdef USE_LIGHTMAP
 #include "../bicubic_filter_inc.glsl"
@@ -1038,8 +1054,14 @@ layout(location = 2) out vec2 motion_vector;
 #endif
 
 #include "../scene_forward_aa_inc.glsl"
+#include "scene_forward_clustered_gbuffer_inc.glsl"
 
 #if !defined(MODE_RENDER_DEPTH) && !defined(MODE_UNSHADED)
+
+#if defined(MODE_DEFERRED_LIGHTING) && !defined(DIFFUSE_BURLEY)
+// Selected for each pixel depending on the contents of the G-buffer.
+#define DIFFUSE_BURLEY
+#endif
 
 // Default to SPECULAR_SCHLICK_GGX.
 #if !defined(SPECULAR_DISABLED) && !defined(SPECULAR_SCHLICK_GGX) && !defined(SPECULAR_TOON)
@@ -1075,7 +1097,7 @@ vec4 fog_process(vec3 vertex) {
 #ifdef USE_RADIANCE_OCTMAP_ARRAY
 		float roughness_lod, blend;
 		blend = modf(mip_level * MAX_ROUGHNESS_LOD, roughness_lod);
-		float cube_lod = vec3_to_oct_lod(dFdx(cube_view), dFdy(cube_view), scene_data_block.data.radiance_pixel_size);
+		float cube_lod = vec3_to_oct_lod(SURFACE_DDX(cube_view), SURFACE_DDY(cube_view), scene_data_block.data.radiance_pixel_size);
 		vec2 cube_uv = vec3_to_oct_with_border(cube_view, vec2(scene_data_block.data.radiance_border_size, 1.0 - scene_data_block.data.radiance_border_size * 2.0));
 		vec3 sky_sample_a = textureLod(sampler2DArray(radiance_octmap, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), vec3(cube_uv, roughness_lod), cube_lod).rgb;
 		vec3 sky_sample_b = textureLod(sampler2DArray(radiance_octmap, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), vec3(cube_uv, roughness_lod + 1), cube_lod).rgb;
@@ -1313,7 +1335,17 @@ void fragment_shader(in SceneData scene_data) {
 #endif
 
 	{
+#ifdef MODE_DEFERRED_LIGHTING
+		// The material was already evaluated when rendering the G-buffer.
+		albedo_highp = gbuffer_albedo;
+		roughness_highp = gbuffer_roughness;
+		metallic_highp = gbuffer_metallic;
+		specular = gbuffer_specular;
+		ao = gbuffer_ao;
+		ao_light_affect = gbuffer_ao_light_affect;
+#else
 #CODE : FRAGMENT
+#endif // MODE_DEFERRED_LIGHTING
 	}
 
 	float roughness = roughness_highp;
@@ -1361,7 +1393,7 @@ void fragment_shader(in SceneData scene_data) {
 
 #if defined(UV_USED) || defined(STREAMING_LOD_USED)
 #if defined(TEXTURE_STREAMING)
-#if !defined(MODE_RENDER_DEPTH)
+#if !defined(MODE_RENDER_DEPTH) || defined(MODE_RENDER_GBUFFER)
 	if (sc_material_feedback()) {
 		// Instance has materials which require feedback.
 #if !defined(STREAMING_LOD_USED)
@@ -1394,7 +1426,7 @@ void fragment_shader(in SceneData scene_data) {
 			}
 		}
 	}
-#endif // MODE_RENDER_DEPTH
+#endif // !MODE_RENDER_DEPTH || MODE_RENDER_GBUFFER
 #endif // TEXTURE_STREAMING
 #endif // UV_USED || STREAMING_LOD_USED
 
@@ -1437,7 +1469,9 @@ void fragment_shader(in SceneData scene_data) {
 
 #endif // !USE_SHADOW_TO_OPACITY
 
-#if defined(NORMAL_MAP_USED)
+#if defined(MODE_DEFERRED_LIGHTING)
+	normal = gbuffer_normal;
+#elif defined(NORMAL_MAP_USED)
 	normal_map.xy = normal_map.xy * 2.0 - 1.0;
 	normal_map.z = sqrt(max(0.0, 1.0 - dot(normal_map.xy, normal_map.xy))); //always ignore Z, as it can be RG packed, Z may be pos/neg, etc.
 
@@ -1550,8 +1584,13 @@ void fragment_shader(in SceneData scene_data) {
 	uint cluster_z = uint(clamp((-vertex.z / scene_data.z_far) * 32.0, 0.0, 31.0));
 
 	//used for interpolating anything cluster related
+#ifdef MODE_DEFERRED_LIGHTING
+	vec3 vertex_ddx = gbuffer_vertex_ddx;
+	vec3 vertex_ddy = gbuffer_vertex_ddy;
+#else
 	vec3 vertex_ddx = dFdx(vertex);
 	vec3 vertex_ddy = dFdy(vertex);
+#endif
 
 	{ // process decals
 
@@ -1662,8 +1701,12 @@ void fragment_shader(in SceneData scene_data) {
 	if (bool(scene_data.flags & SCENE_DATA_FLAGS_USE_ROUGHNESS_LIMITER)) {
 		//https://www.jp.square-enix.com/tech/library/pdf/ImprovedGeometricSpecularAA.pdf
 		float roughness2 = roughness * roughness;
+#ifdef MODE_DEFERRED_LIGHTING
+		float variance = scene_data.roughness_limiter_amount * gbuffer_normal_variance;
+#else
 		vec3 dndu = dFdx(normal), dndv = dFdy(normal);
 		float variance = scene_data.roughness_limiter_amount * (dot(dndu, dndu) + dot(dndv, dndv));
+#endif
 		float kernelRoughness2 = min(2.0 * variance, scene_data.roughness_limiter_limit); //limit effect
 		float filteredRoughness2 = min(1.0, roughness2 + kernelRoughness2);
 		roughness = sqrt(filteredRoughness2);
@@ -1684,6 +1727,10 @@ void fragment_shader(in SceneData scene_data) {
 #ifndef MODE_UNSHADED
 	// Used in regular draw pass and when drawing SDFs for SDFGI and materials for VoxelGI.
 	emission *= scene_data.emissive_exposure_normalization;
+#endif
+#ifdef MODE_DEFERRED_LIGHTING
+	// Already normalized when rendering the G-buffer.
+	emission += gbuffer_emission;
 #endif
 
 #if !defined(MODE_RENDER_DEPTH) && !defined(MODE_UNSHADED)
@@ -1719,7 +1766,7 @@ void fragment_shader(in SceneData scene_data) {
 
 		blend = modf(sqrt(roughness) * MAX_ROUGHNESS_LOD, roughness_lod);
 
-		float ref_lod = vec3_to_oct_lod(dFdx(ref_vec), dFdy(ref_vec), scene_data_block.data.radiance_pixel_size);
+		float ref_lod = vec3_to_oct_lod(SURFACE_DDX(ref_vec), SURFACE_DDY(ref_vec), scene_data_block.data.radiance_pixel_size);
 		vec2 ref_uv = vec3_to_oct_with_border(ref_vec, vec2(scene_data_block.data.radiance_border_size, 1.0 - scene_data_block.data.radiance_border_size * 2.0));
 		vec3 indirect_sample_a = textureLod(sampler2DArray(radiance_octmap, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), vec3(ref_uv, roughness_lod), ref_lod).rgb;
 		vec3 indirect_sample_b = textureLod(sampler2DArray(radiance_octmap, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), vec3(ref_uv, roughness_lod + 1), ref_lod).rgb;
@@ -1750,7 +1797,7 @@ void fragment_shader(in SceneData scene_data) {
 		if (bool(scene_data.flags & SCENE_DATA_FLAGS_USE_AMBIENT_CUBEMAP)) {
 			vec3 ambient_dir = scene_data.radiance_inverse_xform * indirect_normal;
 #ifdef USE_RADIANCE_OCTMAP_ARRAY
-			float ambient_lod = vec3_to_oct_lod(dFdx(ambient_dir), dFdy(ambient_dir), scene_data_block.data.radiance_pixel_size);
+			float ambient_lod = vec3_to_oct_lod(SURFACE_DDX(ambient_dir), SURFACE_DDY(ambient_dir), scene_data_block.data.radiance_pixel_size);
 			vec2 ambient_uv = vec3_to_oct_with_border(ambient_dir, vec2(scene_data_block.data.radiance_border_size, 1.0 - scene_data_block.data.radiance_border_size * 2.0));
 			vec3 cubemap_ambient = textureLod(sampler2DArray(radiance_octmap, DEFAULT_SAMPLER_LINEAR_WITH_MIPMAPS_CLAMP), vec3(ambient_uv, MAX_ROUGHNESS_LOD), ambient_lod).rgb;
 #else
@@ -3134,6 +3181,16 @@ void fragment_shader(in SceneData scene_data) {
 
 #endif //MODE_RENDER_NORMAL_ROUGHNESS
 
+#ifdef MODE_RENDER_GBUFFER
+	gbuffer_albedo_output_buffer = vec4(albedo, ao);
+	gbuffer_surface_output_buffer = gbuffer_pack_surface(normal, geo_normal, roughness, metallic, specular, ao_light_affect, instance_index);
+
+	// The roughness limiter must be applied after decals, so store what it needs to be able to do it while lighting.
+	vec3 normal_ddx = dFdx(normal);
+	vec3 normal_ddy = dFdy(normal);
+	gbuffer_emission_output_buffer = vec4(emission, dot(normal_ddx, normal_ddx) + dot(normal_ddy, normal_ddy));
+#endif // MODE_RENDER_GBUFFER
+
 //nothing happens, so a tree-ssa optimizer will result in no fragment shader :)
 #else
 
@@ -3218,6 +3275,13 @@ void main() {
 #ifdef MODE_DUAL_PARABOLOID
 
 	if (dp_clip > 0.0) {
+		discard;
+	}
+#endif
+
+#ifdef MODE_DEFERRED_LIGHTING
+	SceneData scene_data = scene_data_block.data;
+	if (!gbuffer_load(inv_projection_matrix, scene_data.screen_pixel_size)) {
 		discard;
 	}
 #endif

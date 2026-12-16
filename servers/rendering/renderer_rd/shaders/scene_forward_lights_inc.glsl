@@ -230,6 +230,12 @@ void light_compute(hvec3 N, hvec3 L, hvec3 V, half A, hvec3 light_color, bool is
 			diffuse_brdf_NL = smoothstep(-roughness, max(roughness, half(0.01)), NdotL) * half(1.0 / M_PI);
 
 #elif defined(DIFFUSE_BURLEY)
+#ifdef MODE_DEFERRED_LIGHTING
+			// The diffuse model is a property of the material, so it can be different for each pixel.
+			if (!gbuffer_diffuse_burley) {
+				diffuse_brdf_NL = cNdotL * half(1.0 / M_PI);
+			} else
+#endif
 			{
 				half FD90_minus_1 = half(2.0) * cLdotH * cLdotH * roughness - half(0.5);
 				half FdV = half(1.0) + FD90_minus_1 * SchlickFresnel(cNdotV);

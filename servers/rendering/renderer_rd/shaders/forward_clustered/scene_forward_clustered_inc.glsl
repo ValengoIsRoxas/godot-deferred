@@ -523,11 +523,24 @@ layout(set = 1, binding = 38, std430) buffer restrict MaterialFeedbackBuffer {
 material_feedback;
 #endif
 
+#ifdef MODE_DEFERRED_LIGHTING
+
+/* Set 2 G-Buffer (there is no geometry to draw in this mode) */
+
+layout(set = 2, binding = 0) uniform texture2D gbuffer_depth_texture;
+layout(set = 2, binding = 1) uniform texture2D gbuffer_albedo_texture;
+layout(set = 2, binding = 2) uniform utexture2D gbuffer_surface_texture;
+layout(set = 2, binding = 3) uniform texture2D gbuffer_emission_texture;
+
+#else
+
 /* Set 2 Skeleton & Instancing (can change per item) */
 
 layout(set = 2, binding = 0, std430) restrict readonly buffer Transforms {
 	vec4 data[];
 }
 transforms;
+
+#endif // MODE_DEFERRED_LIGHTING
 
 /* Set 3 User Material */

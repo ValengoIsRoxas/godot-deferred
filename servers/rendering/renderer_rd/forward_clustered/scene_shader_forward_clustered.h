@@ -48,6 +48,8 @@ public:
 		SHADER_GROUP_ADVANCED,
 		SHADER_GROUP_MULTIVIEW,
 		SHADER_GROUP_ADVANCED_MULTIVIEW,
+		SHADER_GROUP_DEFERRED,
+		SHADER_GROUP_ADVANCED_DEFERRED,
 	};
 
 	// Not an enum because these values are constants that are processed as numbers
@@ -74,6 +76,16 @@ public:
 		SHADER_COLOR_PASS_FLAG_COUNT = 1 << 5
 	};
 
+	// G-buffer versions are placed after all the color pass versions.
+	constexpr static uint16_t SHADER_VERSION_GBUFFER_PASS = ShaderVersion::SHADER_VERSION_COLOR_PASS * 2 + SHADER_COLOR_PASS_FLAG_COUNT;
+
+	enum ShaderGBufferPassFlags {
+		SHADER_GBUFFER_PASS_FLAG_UBERSHADER = 1 << 0,
+		SHADER_GBUFFER_PASS_FLAG_VOXEL_GI = 1 << 1,
+		SHADER_GBUFFER_PASS_FLAG_MOTION_VECTORS = 1 << 2,
+		SHADER_GBUFFER_PASS_FLAG_COUNT = 1 << 3
+	};
+
 	enum PipelineVersion {
 		PIPELINE_VERSION_DEPTH_PASS,
 		PIPELINE_VERSION_DEPTH_PASS_DP,
@@ -85,6 +97,8 @@ public:
 		PIPELINE_VERSION_DEPTH_PASS_WITH_NORMAL_AND_ROUGHNESS_MULTIVIEW,
 		PIPELINE_VERSION_DEPTH_PASS_WITH_NORMAL_AND_ROUGHNESS_AND_VOXEL_GI_MULTIVIEW,
 		PIPELINE_VERSION_COLOR_PASS,
+		PIPELINE_VERSION_GBUFFER_PASS, // Can be combined with PIPELINE_COLOR_PASS_FLAG_MOTION_VECTORS.
+		PIPELINE_VERSION_GBUFFER_PASS_WITH_VOXEL_GI, // Can be combined with PIPELINE_COLOR_PASS_FLAG_MOTION_VECTORS.
 		PIPELINE_VERSION_MAX
 	};
 
@@ -222,7 +236,7 @@ public:
 
 		RID version;
 
-		static const uint32_t VERTEX_INPUT_MASKS_SIZE = ShaderVersion::SHADER_VERSION_COLOR_PASS * 2 + SHADER_COLOR_PASS_FLAG_COUNT;
+		static const uint32_t VERTEX_INPUT_MASKS_SIZE = SHADER_VERSION_GBUFFER_PASS + SHADER_GBUFFER_PASS_FLAG_COUNT;
 		std::atomic<uint64_t> vertex_input_masks[VERTEX_INPUT_MASKS_SIZE] = {};
 
 		Vector<ShaderCompiler::GeneratedCode::Texture> texture_uniforms;
@@ -271,6 +285,7 @@ public:
 		bool uses_world_coordinates = false;
 		bool uses_screen_texture_mipmaps = false;
 		bool uses_z_clip_scale = false;
+		bool uses_forward_only_features = false;
 		RSE::CullMode cull_mode = RSE::CULL_MODE_DISABLED;
 
 		bool stencil_enabled = false;
@@ -300,6 +315,10 @@ public:
 		_FORCE_INLINE_ bool uses_shared_shadow_material() const {
 			bool backface_culling = cull_mode == RSE::CULL_MODE_BACK;
 			return !uses_particle_trails && !writes_modelview_or_projection && !uses_vertex && !uses_position && !uses_discard && !uses_depth_prepass_alpha && !uses_alpha_clip && !uses_alpha_antialiasing && backface_culling && !uses_point_size && !uses_world_coordinates && !wireframe && !uses_z_clip_scale && !stencil_enabled;
+		}
+
+		_FORCE_INLINE_ bool uses_deferred_shading() const {
+			return !uses_forward_only_features && !uses_alpha_pass();
 		}
 
 		virtual void set_code(const String &p_Code);
@@ -350,6 +369,36 @@ public:
 	ShaderCompiler compiler;
 	bool emulate_point_size = false;
 	bool depth_prepass_enabled = false;
+	bool deferred_shading_enabled = false;
+
+	// Fullscreen pass that lights the G-buffer.
+	struct DeferredLighting {
+		enum ShaderVersion {
+			SHADER_VERSION_DEFAULT,
+			SHADER_VERSION_SEPARATE_SPECULAR,
+		};
+
+		struct PipelineKey {
+			RD::FramebufferFormatID framebuffer_format_id;
+			ShaderSpecialization shader_specialization = {};
+			uint32_t separate_specular = false;
+
+			uint32_t hash() const {
+				uint32_t h = hash_murmur3_one_64(framebuffer_format_id);
+				h = hash_murmur3_one_32(shader_specialization.packed_0, h);
+				h = hash_murmur3_one_32(shader_specialization.packed_1, h);
+				h = hash_murmur3_one_32(shader_specialization.packed_2, h);
+				h = hash_murmur3_one_32(separate_specular, h);
+				return hash_fmix32(h);
+			}
+		};
+
+		SceneForwardClusteredShaderRD shader;
+		RID shader_version;
+		PipelineHashMapRD<PipelineKey, SceneShaderForwardClustered, void (SceneShaderForwardClustered::*)(PipelineKey)> pipeline_hash_map;
+	} deferred_lighting;
+
+	void _create_deferred_lighting_pipeline(DeferredLighting::PipelineKey p_pipeline_key);
 
 	RID default_shader;
 	RID default_material;
@@ -391,6 +440,8 @@ public:
 	bool is_advanced_shader_group_enabled(bool p_multiview) const;
 	uint32_t get_pipeline_compilations(RSE::PipelineSource p_source);
 	RID get_default_shader_rd(bool p_is_multiview = false);
+	RID get_deferred_lighting_shader_rd();
+	RID get_deferred_lighting_pipeline(RD::FramebufferFormatID p_framebuffer_format_id, const ShaderSpecialization &p_specialization, bool p_separate_specular);
 };
 
 } // namespace RendererSceneRenderImplementation

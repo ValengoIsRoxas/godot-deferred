@@ -83,6 +83,7 @@ void SceneShaderForwardClustered::ShaderData::set_code(const String &p_code) {
 	uses_world_coordinates = false;
 	uses_particle_trails = false;
 	uses_z_clip_scale = false;
+	uses_forward_only_features = false;
 
 	int depth_drawi = DEPTH_DRAW_OPAQUE;
 
@@ -214,6 +215,42 @@ void SceneShaderForwardClustered::ShaderData::set_code(const String &p_code) {
 	stencil_compare = StencilCompare(stencil_comparei);
 	stencil_reference = stencil_referencei;
 
+	// Anything that affects lighting and isn't stored in the G-buffer must be listed here, so that materials using it are rendered with forward shading.
+	static const char *forward_only_defines[] = {
+		"#define ALPHA_ANTIALIASING_EDGE_USED\n",
+		"#define AMBIENT_LIGHT_DISABLED\n",
+		"#define BENT_NORMAL_MAP_USED\n",
+		"#define CUSTOM_FOG_USED\n",
+		"#define CUSTOM_IRRADIANCE_USED\n",
+		"#define CUSTOM_RADIANCE_USED\n",
+		"#define DEBUG_DRAW_PSSM_SPLITS\n",
+		"#define DEPTH_USED\n",
+		"#define DIFFUSE_LAMBERT_WRAP\n",
+		"#define DIFFUSE_TOON\n",
+		"#define ENABLE_SSS\n",
+		"#define ENABLE_TRANSMITTANCE\n",
+		"#define FOG_DISABLED\n",
+		"#define LIGHT_ANISOTROPY_USED\n",
+		"#define LIGHT_BACKLIGHT_USED\n",
+		"#define LIGHT_CLEARCOAT_USED\n",
+		"#define LIGHT_RIM_USED\n",
+		"#define LIGHT_VERTEX_USED\n",
+		"#define MODE_UNSHADED\n",
+		"#define PREMUL_ALPHA_USED\n",
+		"#define SHADOWS_DISABLED\n",
+		"#define SPECULAR_DISABLED\n",
+		"#define SPECULAR_OCCLUSION_DISABLED\n",
+		"#define SPECULAR_TOON\n",
+		"#define USE_SHADOW_TO_OPACITY\n",
+		"#define USE_VERTEX_LIGHTING\n",
+	};
+
+	// Materials that modify the projection are excluded as well, since the position is reconstructed from the depth buffer.
+	uses_forward_only_features = gen_code.code.has("light") || writes_modelview_or_projection || uses_position || uses_z_clip_scale || stencil_enabled || wireframe;
+	for (const char *define : forward_only_defines) {
+		uses_forward_only_features = uses_forward_only_features || gen_code.defines.has(define);
+	}
+
 #if 0
 	print_line("**compiling shader:");
 	print_line("**defines:\n");
@@ -320,6 +357,24 @@ uint16_t SceneShaderForwardClustered::ShaderData::_get_shader_version(PipelineVe
 			}
 
 			return ShaderVersion::SHADER_VERSION_COLOR_PASS * 2 + shader_flags;
+		} break;
+		case PIPELINE_VERSION_GBUFFER_PASS:
+		case PIPELINE_VERSION_GBUFFER_PASS_WITH_VOXEL_GI: {
+			int shader_flags = 0;
+
+			if (p_ubershader) {
+				shader_flags |= SHADER_GBUFFER_PASS_FLAG_UBERSHADER;
+			}
+
+			if (p_pipeline_version == PIPELINE_VERSION_GBUFFER_PASS_WITH_VOXEL_GI) {
+				shader_flags |= SHADER_GBUFFER_PASS_FLAG_VOXEL_GI;
+			}
+
+			if (p_color_pass_flags & PIPELINE_COLOR_PASS_FLAG_MOTION_VECTORS) {
+				shader_flags |= SHADER_GBUFFER_PASS_FLAG_MOTION_VECTORS;
+			}
+
+			return SHADER_VERSION_GBUFFER_PASS + shader_flags;
 		} break;
 		default: {
 			DEV_ASSERT(false && "Unknown pipeline version.");
@@ -470,6 +525,11 @@ void SceneShaderForwardClustered::ShaderData::_create_pipeline(PipelineKey p_pip
 			case PIPELINE_VERSION_DEPTH_PASS_WITH_MATERIAL:
 				// Writes to normal and roughness in opaque way.
 				blend_state = RD::PipelineColorBlendState::create_disabled(5);
+				break;
+			case PIPELINE_VERSION_GBUFFER_PASS:
+			case PIPELINE_VERSION_GBUFFER_PASS_WITH_VOXEL_GI:
+				// Normal and roughness, VoxelGI, motion vectors, albedo, surface and emission.
+				blend_state = RD::PipelineColorBlendState::create_disabled(6);
 				break;
 			case PIPELINE_VERSION_DEPTH_PASS:
 			case PIPELINE_VERSION_DEPTH_PASS_DP:
@@ -624,6 +684,12 @@ SceneShaderForwardClustered::SceneShaderForwardClustered() {
 SceneShaderForwardClustered::~SceneShaderForwardClustered() {
 	RendererRD::MaterialStorage *material_storage = RendererRD::MaterialStorage::get_singleton();
 
+	if (deferred_lighting.shader_version.is_valid()) {
+		// Pipelines must be freed before the shader they depend on.
+		deferred_lighting.pipeline_hash_map.clear_pipelines();
+		deferred_lighting.shader.version_free(deferred_lighting.shader_version);
+	}
+
 	RD::get_singleton()->free_rid(default_vec4_xform_buffer);
 	RD::get_singleton()->free_rid(shadow_sampler);
 	RD::get_singleton()->free_rid(default_material_feedback_buffer);
@@ -643,6 +709,14 @@ void SceneShaderForwardClustered::init(const String p_defines) {
 	emulate_point_size = !RD::get_singleton()->has_feature(RD::SUPPORTS_POINT_SIZE);
 
 	depth_prepass_enabled = GLOBAL_GET("rendering/driver/depth_prepass/enable");
+
+	// Vertex shading can't be deferred, as lighting is evaluated before rasterization.
+	const bool force_vertex_shading_enabled = GLOBAL_GET("rendering/shading/overrides/force_vertex_shading");
+	deferred_shading_enabled = GLOBAL_GET("rendering/shading/deferred/enabled") && !force_vertex_shading_enabled;
+	if (deferred_shading_enabled && RD::get_singleton()->limit_get(RD::LIMIT_MAX_FRAMEBUFFER_COLOR_ATTACHMENTS) < 6) {
+		WARN_PRINT("Deferred shading requires support for at least 6 color attachments, which this device doesn't provide. Falling back to forward shading.");
+		deferred_shading_enabled = false;
+	}
 
 	{
 		Vector<ShaderRD::VariantDefine> shader_versions;
@@ -690,12 +764,42 @@ void SceneShaderForwardClustered::init(const String p_defines) {
 			shader_versions.push_back(ShaderRD::VariantDefine(group, version, false));
 		}
 
+		Vector<String> gbuffer_pass_flags = {
+			"\n#define UBERSHADER\n", // SHADER_GBUFFER_PASS_FLAG_UBERSHADER
+			"\n#define MODE_RENDER_VOXEL_GI\n", // SHADER_GBUFFER_PASS_FLAG_VOXEL_GI
+			"\n#define MOTION_VECTORS\n", // SHADER_GBUFFER_PASS_FLAG_MOTION_VECTORS
+		};
+
+		for (int i = 0; i < SHADER_GBUFFER_PASS_FLAG_COUNT; i++) {
+			String version = "\n#define MODE_RENDER_DEPTH\n#define MODE_RENDER_NORMAL_ROUGHNESS\n#define MODE_RENDER_GBUFFER\n";
+			for (int j = 0; (1 << j) < SHADER_GBUFFER_PASS_FLAG_COUNT; j += 1) {
+				if ((1 << j) & i) {
+					version += gbuffer_pass_flags[j];
+				}
+			}
+
+			bool advanced_group = (i & SHADER_GBUFFER_PASS_FLAG_VOXEL_GI) || (i & SHADER_GBUFFER_PASS_FLAG_MOTION_VECTORS);
+			shader_versions.push_back(ShaderRD::VariantDefine(advanced_group ? SHADER_GROUP_ADVANCED_DEFERRED : SHADER_GROUP_DEFERRED, version, false));
+		}
+
 		Vector<uint64_t> dynamic_buffers;
 		dynamic_buffers.push_back(ShaderRD::DynamicBuffer::encode(RenderForwardClustered::RENDER_PASS_UNIFORM_SET, 2));
 		shader.initialize(shader_versions, p_defines, Vector<RD::PipelineImmutableSampler>(), dynamic_buffers);
 
 		if (RendererCompositorRD::get_singleton()->is_xr_enabled()) {
 			shader.enable_group(SHADER_GROUP_MULTIVIEW);
+		}
+
+		if (deferred_shading_enabled) {
+			shader.enable_group(SHADER_GROUP_DEFERRED);
+
+			Vector<String> lighting_versions;
+			lighting_versions.push_back("\n#define MODE_DEFERRED_LIGHTING\n"); // SHADER_VERSION_DEFAULT
+			lighting_versions.push_back("\n#define MODE_DEFERRED_LIGHTING\n#define MODE_SEPARATE_SPECULAR\n"); // SHADER_VERSION_SEPARATE_SPECULAR
+			deferred_lighting.shader.initialize(lighting_versions, p_defines, Vector<RD::PipelineImmutableSampler>(), dynamic_buffers);
+			deferred_lighting.shader_version = deferred_lighting.shader.version_create();
+			deferred_lighting.pipeline_hash_map.set_creation_object_and_function(this, &SceneShaderForwardClustered::_create_deferred_lighting_pipeline);
+			deferred_lighting.pipeline_hash_map.set_compilations(pipeline_compilations, &singleton_mutex);
 		}
 	}
 
@@ -1034,6 +1138,10 @@ void SceneShaderForwardClustered::set_default_specialization(const ShaderSpecial
 	for (ShaderData &shader_data : shader_list) {
 		shader_data.pipeline_hash_map.clear_pipelines();
 	}
+
+	if (deferred_shading_enabled) {
+		deferred_lighting.pipeline_hash_map.clear_pipelines();
+	}
 }
 
 void SceneShaderForwardClustered::enable_multiview_shader_group() {
@@ -1043,6 +1151,9 @@ void SceneShaderForwardClustered::enable_multiview_shader_group() {
 void SceneShaderForwardClustered::enable_advanced_shader_group(bool p_needs_multiview) {
 	if (p_needs_multiview || RendererCompositorRD::get_singleton()->is_xr_enabled()) {
 		shader.enable_group(SHADER_GROUP_ADVANCED_MULTIVIEW);
+	}
+	if (deferred_shading_enabled) {
+		shader.enable_group(SHADER_GROUP_ADVANCED_DEFERRED);
 	}
 	shader.enable_group(SHADER_GROUP_ADVANCED);
 }
@@ -1082,4 +1193,50 @@ RID SceneShaderForwardClustered::get_default_shader_rd(bool p_is_multiview) {
 	}
 
 	return shader_rd;
+}
+
+void SceneShaderForwardClustered::_create_deferred_lighting_pipeline(DeferredLighting::PipelineKey p_pipeline_key) {
+	Vector<RD::PipelineSpecializationConstant> specialization_constants;
+	RD::PipelineSpecializationConstant sc;
+	sc.constant_id = 0;
+	sc.int_value = p_pipeline_key.shader_specialization.packed_0;
+	sc.type = RD::PIPELINE_SPECIALIZATION_CONSTANT_TYPE_INT;
+	specialization_constants.push_back(sc);
+
+	sc.constant_id = 1;
+	sc.int_value = p_pipeline_key.shader_specialization.packed_1;
+	sc.type = RD::PIPELINE_SPECIALIZATION_CONSTANT_TYPE_INT;
+	specialization_constants.push_back(sc);
+
+	RID shader_rid = deferred_lighting.shader.version_get_shader(deferred_lighting.shader_version, p_pipeline_key.separate_specular ? DeferredLighting::SHADER_VERSION_SEPARATE_SPECULAR : DeferredLighting::SHADER_VERSION_DEFAULT);
+	ERR_FAIL_COND(shader_rid.is_null());
+
+	// Color pass -> attachment 0: Color/Diffuse, attachment 1: Separate Specular
+	RID pipeline = RD::get_singleton()->render_pipeline_create(shader_rid, p_pipeline_key.framebuffer_format_id, RD::INVALID_ID, RD::RENDER_PRIMITIVE_TRIANGLES, RD::PipelineRasterizationState(), RD::PipelineMultisampleState(), RD::PipelineDepthStencilState(), RD::PipelineColorBlendState::create_disabled(2), 0, 0, specialization_constants);
+	ERR_FAIL_COND(pipeline.is_null());
+
+	deferred_lighting.pipeline_hash_map.add_compiled_pipeline(p_pipeline_key.hash(), pipeline);
+}
+
+RID SceneShaderForwardClustered::get_deferred_lighting_shader_rd() {
+	return deferred_lighting.shader.version_get_shader(deferred_lighting.shader_version, DeferredLighting::SHADER_VERSION_DEFAULT);
+}
+
+RID SceneShaderForwardClustered::get_deferred_lighting_pipeline(RD::FramebufferFormatID p_framebuffer_format_id, const ShaderSpecialization &p_specialization, bool p_separate_specular) {
+	DeferredLighting::PipelineKey pipeline_key;
+	pipeline_key.framebuffer_format_id = p_framebuffer_format_id;
+	pipeline_key.shader_specialization = p_specialization;
+	pipeline_key.separate_specular = p_separate_specular;
+
+	RID pipeline = deferred_lighting.pipeline_hash_map.get_pipeline(pipeline_key, pipeline_key.hash(), false, RSE::PIPELINE_SOURCE_SPECIALIZATION);
+	if (pipeline.is_valid()) {
+		return pipeline;
+	}
+
+	// The specialized pipeline is still being compiled in the background. Use a more generic version in the meantime, with the features
+	// that depend on the visible positional lights always enabled. This has no effect on the result, as the shader also checks them for each light.
+	pipeline_key.shader_specialization.use_light_projector = true;
+	pipeline_key.shader_specialization.use_light_soft_shadows = true;
+	pipeline_key.shader_specialization.cluster_has_area_light = true;
+	return deferred_lighting.pipeline_hash_map.get_pipeline(pipeline_key, pipeline_key.hash(), true, RSE::PIPELINE_SOURCE_DRAW);
 }

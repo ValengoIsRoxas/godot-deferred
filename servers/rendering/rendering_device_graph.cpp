@@ -2427,9 +2427,17 @@ void RenderingDeviceGraph::add_draw_list_end() {
 		trackers[i] = resource_tracker;
 	}
 
+	// Unused attachments are not part of the render pass, so the clear values must be compacted to match its attachments.
 	RDD::RenderPassClearValue *clear_values = command->clear_values();
+	uint32_t clear_value_index = 0;
 	for (uint32_t i = 0; i < command->clear_values_count; i++) {
-		clear_values[i] = draw_instruction_list.attachment_clear_values[i];
+		if (i >= command->trackers_count || framebuffer_cache->trackers[i] != nullptr) {
+			clear_values[clear_value_index++] = draw_instruction_list.attachment_clear_values[i];
+		}
+	}
+
+	while (clear_value_index < command->clear_values_count) {
+		clear_values[clear_value_index++] = RDD::RenderPassClearValue();
 	}
 
 	memcpy(command->instruction_data(), draw_instruction_list.data.ptr(), instruction_data_size);

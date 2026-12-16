@@ -1,3 +1,46 @@
+# Godot with deferred shading (unofficial fork)
+
+> [!IMPORTANT]
+> **All the new code in this fork was written by AI** (Claude, using Claude Code).
+> That means 100% of the changes on top of the official engine, including this
+> section. The review and the tests were also done with AI.
+>
+> This is an experiment. It is not affiliated with or endorsed by the Godot
+> project. Please don't report problems found here to Godot, and don't submit
+> this code there, as Godot doesn't accept AI-written code.
+
+This fork adds optional deferred shading to the Forward+ renderer. It is based
+on a development version of Godot 4.9. The `master` branch is the unmodified
+engine, so you can
+[see every change here](https://github.com/ValengoIsRoxas/godot-deferred/compare/master...deferred-shading).
+
+**How to enable it:** build this branch like any other version of Godot, turn on
+`rendering/shading/deferred/enabled` in the Project Settings (with
+**Advanced Settings** on), and restart the editor. It is off by default.
+
+**When it helps:** scenes with many lights and lots of small triangles. Simple
+scenes get slower. GPU time per frame at 1920×1080, forward → deferred:
+
+| Scene | RTX 3080 Ti | Intel integrated GPU |
+| --- | --- | --- |
+| Simple | 0.34 → 0.43 ms | 3.9 → 5.3 ms |
+| 100 lights, low poly | 1.86 → 1.94 ms | 20.4 → 20.3 ms |
+| 100 lights, dense meshes | 7.3 → 5.1 ms | 85.0 → 47.7 ms |
+| 24 lights with shadows, dense meshes | 6.3 → 4.8 ms | 57.3 → 39.2 ms |
+
+**Known limitations:**
+
+- Only tested on Linux with Vulkan. Metal, Direct3D 12, XR and exported projects
+  are untested.
+- Transparent objects and some materials still use forward shading. So do
+  viewports with MSAA.
+- A material that can only use forward shading and has a negative render priority
+  is still drawn on top of deferred objects in exactly the same place.
+
+The original Godot README follows.
+
+---
+
 # Godot Engine
 
 <p align="center">
